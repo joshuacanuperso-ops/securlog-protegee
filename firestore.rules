@@ -1,0 +1,139 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Identité : Firebase Authentication + fiche SecurLog ----------
+    // accounts/{uid Firebase} = { login } relie un compte Firebase à une fiche users/{login}.
+    // La fiche doit aussi porter le même authUid : un compte Firebase seul ne donne accès à rien.
+    function login() { return get(/databases/$(database)/documents/accounts/$(request.auth.uid)).data.login; }
+    function me() { return get(/databases/$(database)/documents/users/$(login())).data; }
+    function ok() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/accounts/$(request.auth.uid))
+        && me().get('authUid', '') == request.auth.uid
+        && me().get('active', false) == true;
+    }
+    function admin() { return ok() && me().get('role', '') == 'admin'; }
+    function onSite(s) { return s in me().get('siteIds', []); }
+    function seesSite(s) { return me().get('permissions', {}).get('viewSiteEvents', false) == true && onSite(s); }
+    function changes(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+
+    // ---------- Comptes ----------
+    match /accounts/{id} {
+      allow get: if request.auth != null && (request.auth.uid == id || admin());
+      allow list: if admin();
+      allow create, update, delete: if admin() && id != request.auth.uid;   // un admin ne peut pas se couper l'accès
+    }
+    // Identifiant -> e-mail, lu avant la connexion. Lecture d'une fiche précise seulement, jamais la liste.
+    match /logins/{id} {
+      allow get: if true;
+      allow list: if false;
+      allow write: if admin();
+    }
+    match /users/{id} {
+      allow get: if request.auth != null && exists(/databases/$(database)/documents/accounts/$(request.auth.uid))
+        && (login() == id || admin());
+      allow list: if admin();
+      allow create: if admin();
+      allow update: if (admin() && (id != login() || !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'active', 'authUid'])))
+        || (ok() && id == login() && changes(['passkeys']));
+      allow delete: if false;
+    }
+
+    // ---------- Sites, rondes, balises ----------
+    match /sites/{id} {
+      allow get: if ok() && (admin() || onSite(id));
+      allow list, write: if admin();
+    }
+    match /sitePlans/{id} {
+      allow get: if ok() && (admin() || onSite(id));
+      allow list, write: if admin();
+    }
+    match /rounds/{id} {
+      allow read: if ok() && (admin() || onSite(resource.data.siteId));
+      allow write: if admin();
+    }
+    match /checkpoints/{id} {
+      allow read: if ok() && (admin() || onSite(resource.data.siteId));
+      allow write: if admin();
+    }
+    match /qrSecrets/{id} { allow read, write: if admin(); }
+
+    // ---------- Activité des agents ----------
+    match /runs/{id} {
+      allow read: if ok() && (resource.data.agentId == login() || admin());
+      allow create: if ok() && request.resource.data.agentId == login() && onSite(request.resource.data.siteId);
+      allow update: if ok() && resource.data.agentId == login() && changes(['status', 'endedAt']);
+    }
+    match /shifts/{id} {
+      allow read: if ok() && (resource.data.agentId == login() || admin());
+      allow create: if ok() && request.resource.data.agentId == login() && onSite(request.resource.data.siteId);
+      allow update: if ok() && resource.data.agentId == login() && resource.data.endedAt == null
+        && changes(['endedAt', 'endRecordedAt', 'instructionsGiven']);
+    }
+    match /positions/{id} {
+      allow read: if admin();
+      allow create, update: if ok() && id == login() && request.resource.data.get('agentId', id) == id;
+    }
+    match /loginLog/{id} {
+      allow read: if admin();
+      allow create: if ok() && request.resource.data.uid == login();
+    }
+
+    // Demande d'aide depuis l'écran de connexion (sans compte) : création limitée, lecture réservée aux admins
+    match /helpRequests/{id} {
+      allow read: if admin();
+      allow create: if request.resource.data.status == 'ouvert'
+        && request.resource.data.at == request.time
+        && request.resource.data.keys().hasOnly(['login', 'name', 'message', 'reason', 'status', 'at', 'atClient', 'device'])
+        && request.resource.data.login is string && request.resource.data.login.size() <= 120
+        && request.resource.data.name is string && request.resource.data.name.size() <= 120
+        && request.resource.data.message is string && request.resource.data.message.size() <= 2000
+        && request.resource.data.device is string && request.resource.data.device.size() <= 200
+        && (request.resource.data.reason == null || (request.resource.data.reason is string && request.resource.data.reason.size() <= 200));
+      allow update: if admin() && changes(['status', 'handledBy', 'handledAt']);
+    }
+
+    // ---------- Main courante ----------
+    // Un agent lit ses entrées, et celles de ses sites seulement s'il en a la permission. Aucune suppression.
+    match /events/{id} {
+      function mayRead(d) { return d.authorId == login() || admin() || seesSite(d.siteId); }
+      allow read: if ok() && mayRead(resource.data);
+      allow create: if ok() && request.resource.data.authorId == login()
+        && request.resource.data.status == 'ouvert'
+        && request.resource.data.createdAt == request.time
+        && (admin() || onSite(request.resource.data.siteId));
+      allow update: if admin() && changes(['status']) && request.resource.data.status in ['ouvert', 'en_cours', 'clos'];
+
+      match /history/{hid} {
+        function ev() { return get(/databases/$(database)/documents/events/$(id)).data; }
+        allow read: if ok() && mayRead(ev());
+        allow create: if ok() && request.resource.data.by == login() && request.resource.data.at == request.time
+          && (admin() || (ev().authorId == login() && request.resource.data.keys().hasOnly(['by', 'byName', 'at', 'atClient', 'note', 'photo', 'w', 'h'])))
+          && (!('photo' in request.resource.data) || (request.resource.data.photo is string && request.resource.data.photo.size() < 950000));
+      }
+    }
+
+    // Scans : création seule, jeton QR vérifié par le serveur, un seul scan par point et par ronde, heure serveur obligatoire
+    match /scans/{id} {
+      allow read: if ok() && (resource.data.agentId == login() || admin());
+      allow create: if ok() && request.resource.data.agentId == login() && onSite(request.resource.data.siteId)
+        && id == request.resource.data.runId + '_' + request.resource.data.checkpointId
+        && request.resource.data.receivedAt == request.time
+        && request.resource.data.scannedAt <= request.time + duration.value(2, 'm')
+        && get(/databases/$(database)/documents/runs/$(request.resource.data.runId)).data.agentId == login()
+        && get(/databases/$(database)/documents/checkpoints/$(request.resource.data.checkpointId)).data.siteId == request.resource.data.siteId
+        && (request.resource.data.get('manual', false) == true ? manualOk() : qrOk());
+      // Ronde sans QR code : seul l'administrateur choisit ce mode, dans la fiche de la ronde
+      function manualOk() {
+        return request.resource.data.token == null
+          && get(/databases/$(database)/documents/checkpoints/$(request.resource.data.checkpointId)).data.roundId == request.resource.data.roundId
+          && get(/databases/$(database)/documents/rounds/$(request.resource.data.roundId)).data.get('qr', true) == false;
+      }
+      function qrOk() {
+        return get(/databases/$(database)/documents/qrSecrets/$(request.resource.data.checkpointId)).data.token == request.resource.data.token;
+      }
+      allow update, delete: if false;
+    }
+  }
+}
